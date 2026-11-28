@@ -1,0 +1,220 @@
+#!/bin/sh
+# ============================================================================
+# Hotspot Lagbe — OpenWrt firmware agent ("hl-agent")
+# ----------------------------------------------------------------------------
+# Connects the router to the Hotspot Lagbe platform:
+#   1. CLAIM      -> POST /api/device/claim  with the code the host shows in
+#                    the Owner panel (Owner → router → claim code)
+#   2. HEARTBEAT  -> POST /api/device/heartbeat every heartbeat_sec; the reply
+#                    carries the live settings the host controls in the panel
+#                    (share limits, guest cap, schedule, SSID names) and the
+#                    agent applies them to the router (SQM/tc + wireless).
+#   3. PORTAL     -> keeps the captive portal (CoovaChilli UAM) pointed at the
+#                    platform so guests see the Hotspot Lagbe portal page.
+#
+# Pure POSIX sh + busybox (no bash, no curl needed — uses wget/uclient-fetch).
+# Configuration lives in UCI: /etc/config/hotspotlagbe
+#   uci set hotspotlagbe.main.claim_code='CLAIM-XXXX'; uci commit
+#   /etc/init.d/hl-agent restart
+#
+# Demo mode (works on any Linux/Termux, no OpenWrt):
+#   HL_DEMO=1 HL_API_BASE=http://localhost:3000 ./hl-agent once
+# ============================================================================
+
+AGENT_VERSION="1.0.0"
+STATE_DIR="/var/run/hotspot-lagbe"
+STATE_FILE="$STATE_DIR/state.json"
+UCI_BIN="uci"
+LOG_TAG="hl-agent"
+
+# ---------------------------------------------------------------- helpers ---
+log() { logger -t "$LOG_TAG" -s "$*"; }
+
+uci_get() { $UCI_BIN -q get "$1" 2>/dev/null || echo "$2"; }
+
+# tiny JSON string/number/bool field reader (busybox has no jq; values are flat)
+json_field() { # json_field <json> <key>
+  echo "$1" | sed -n "s/^.*\"$2\"[: ]*\"\{0,1\}\([^\",}]*\)\"\{0,1\}[,}].*/\1/p" | head -n1
+}
+
+mac_of() {
+  if [ -r /sys/class/net/eth0/address ]; then
+    cat /sys/class/net/eth0/address
+  else
+    echo "00:00:00:00:00:00"
+  fi
+}
+
+model_of() {
+  if [ -r /tmp/sysinfo/model ]; then cat /tmp/sysinfo/model; else echo "unknown"; fi
+}
+
+http_post() { # http_post <url> <json-body>
+  local url="$1" body="$2"
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsS -m 15 -H 'Content-Type: application/json' -d "$body" "$url" 2>/dev/null
+  else
+    # busybox wget POST
+    echo "$body" | wget -q -O - --header='Content-Type: application/json' \
+      --post-data="$body" "$url" 2>/dev/null \
+      || uclient-fetch -q -O - --post-data="$body" --header='Content-Type: application/json' "$url" 2>/dev/null
+  fi
+}
+
+# ------------------------------------------------------------ config ------
+ENABLED=$(uci_get hotspotlagbe.main.enabled 1)
+API_BASE=$(uci_get hotspotlagbe.main.api_base 'https://hotspotlagbe.com')
+CLAIM_CODE=$(uci_get hotspotlagbe.main.claim_code '')
+NAS_ID=$(uci_get hotspotlagbe.main.nas_id '')
+SECRET=$(uci_get hotspotlagbe.main.secret '')
+HB_SEC=$(uci_get hotspotlagbe.main.heartbeat_sec 60)
+SHARE_ENABLED=$(uci_get hotspotlagbe.main.share_enabled 1)
+MAX_DOWN=$(uci_get hotspotlagbe.main.share_max_down_kbps 8000)
+MAX_UP=$(uci_get hotspotlagbe.main.share_max_up_kbps 2000)
+MAX_GUESTS=$(uci_get hotspotlagbe.main.max_guests 16)
+GUEST_SSID=$(uci_get hotspotlagbe.main.guest_ssid 'Hotspot Lagbe WiFi')
+
+# ---------------------------------------------------------------- claim ----
+do_claim() {
+  if [ -z "$CLAIM_CODE" ]; then
+    log "no claim_code configured — waiting (set hotspotlagbe.main.claim_code)"
+    return 1
+  fi
+  log "claiming with $CLAIM_CODE ..."
+  resp=$(http_post "$API_BASE/api/device/claim" \
+    "{\"claimCode\":\"$CLAIM_CODE\",\"mac\":\"$(mac_of)\",\"model\":\"$(model_of)\",\"fwVersion\":\"$AGENT_VERSION\"}")
+  [ -z "$resp" ] && { log "claim failed (no response)"; return 1; }
+  ok=$(json_field "$resp" ok)
+  [ "$ok" != "true" ] && { log "claim rejected: $resp"; return 1; }
+  NAS_ID=$(json_field "$resp" nasId)
+  SECRET=$(json_field "$resp" secret)
+  [ -z "$NAS_ID" ] || [ -z "$SECRET" ] && { log "claim response incomplete"; return 1; }
+  $UCI_BIN set hotspotlagbe.main.nas_id="$NAS_ID"
+  $UCI_BIN set hotspotlagbe.main.secret="$SECRET"
+  $UCI_BIN commit hotspotlagbe
+  log "claimed OK — nasId=$NAS_ID"
+  return 0
+}
+
+# ------------------------------------------------------- apply settings ----
+apply_settings() { # apply_settings <settings-json>
+  local s="$1"
+  [ -z "$s" ] || [ "$s" = "null" ] && return 0
+  se=$(json_field "$s" shareEnabled)
+  down=$(json_field "$s" shareMaxDownKbps)
+  up=$(json_field "$s" shareMaxUpKbps)
+  guests=$(json_field "$s" maxGuests)
+  gwifi=$(echo "$s" | sed -n 's/^.*"guestSsid":"\([^"]*\)".*/\1/p')
+
+  [ -z "$down" ] || [ "$down" = "null" ] || down_current="$down"
+  [ -z "$up" ] || [ "$up" = "null" ] || up_current="$up"
+  [ -z "$guests" ] || [ "$guests" = "null" ] || guests_current="$guests"
+  [ -z "$gwifi" ] || [ "$gwifi" = "null" ] || gwifi_current="$gwifi"
+
+  if [ -n "$down" ] && [ "$down" != "$MAX_DOWN" ]; then
+    $UCI_BIN set hotspotlagbe.main.share_max_down_kbps="$down"
+    MAX_DOWN="$down"
+  fi
+  if [ -n "$up" ] && [ "$up" != "$MAX_UP" ]; then
+    $UCI_BIN set hotspotlagbe.main.share_max_up_kbps="$up"
+    MAX_UP="$up"
+  fi
+  if [ -n "$guests" ] && [ "$guests" != "$MAX_GUESTS" ]; then
+    $UCI_BIN set hotspotlagbe.main.max_guests="$guests"
+    MAX_GUESTS="$guests"
+  fi
+  if [ -n "$gwifi" ] && [ "$gwifi" != "$GUEST_SSID" ]; then
+    $UCI_BIN set hotspotlagbe.main.guest_ssid="$gwifi"
+    GUEST_SSID="$gwifi"
+  fi
+  $UCI_BIN commit hotspotlagbe
+
+  # 1) guest SSID name (wireless) — only when OpenWrt wireless exists
+  if [ -d /sys/class/ieee80211 ] 2>/dev/null; then
+    for wdev in $(awk '/config wifi-iface/,$0' /etc/config/wireless 2>/dev/null | true); do :; done
+    if $UCI_BIN -q get wireless.default_guest >/dev/null 2>&1; then
+      cur=$($UCI_BIN -q get wireless.default_guest.ssid)
+      [ "$cur" != "$GUEST_SSID" ] && { $UCI_BIN set wireless.default_guest.ssid="$GUEST_SSID"; $UCI_BIN commit wireless; wifi reload; log "guest SSID -> $GUEST_SSID"; }
+    fi
+  fi
+
+  # 2) SQM share limits (if sqm-scripts present) — shape the guest bridge
+  if $UCI_BIN -q get sqm >/dev/null 2>&1; then
+    kbit="$((MAX_DOWN + MAX_UP))"
+    cur=$($UCI_BIN -q get sqm.@queue[0].download)
+    if [ "$cur" != "$MAX_DOWN" ]; then
+      $UCI_BIN set sqm.@queue[0].download="$MAX_DOWN"
+      $UCI_BIN set sqm.@queue[0].upload="$MAX_UP"
+      $UCI_BIN commit sqm
+      /etc/init.d/sqm restart 2>/dev/null
+      log "SQM shaped to ${MAX_DOWN}/${MAX_UP} kbps"
+    fi
+  fi
+
+  # 3) share window state file for the LuCI app
+  mkdir -p "$STATE_DIR"
+  printf '{"shareEnabled":%s,"maxDownKbps":%s,"maxUpKbps":%s,"maxGuests":%s,"guestSsid":"%s","ts":"%s"}\n' \
+    "$([ "$se" = "true" ] || [ "$SHARE_ENABLED" = "1" ] && echo true || echo false)" \
+    "$MAX_DOWN" "$MAX_UP" "$MAX_GUESTS" "$GUEST_SSID" "$(date +%s)" > "$STATE_FILE"
+}
+
+# ------------------------------------------------------------- heartbeat ---
+do_heartbeat() {
+  resp=$(http_post "$API_BASE/api/device/heartbeat" \
+    "{\"nasId\":\"$NAS_ID\",\"secret\":\"$SECRET\",\"uptime\":\"$(cut -d' ' -f1 /proc/uptime 2>/dev/null)\"}")
+  [ -z "$resp" ] && { log "heartbeat failed (no response)"; return 1; }
+  ok=$(json_field "$resp" ok)
+  [ "$ok" != "true" ] && { log "heartbeat rejected: $resp"; return 1; }
+  settings=$(echo "$resp" | sed -n 's/.*"settings":\({.*}\),\?"ts".*/\1/p')
+  [ -z "$settings" ] && settings=$(echo "$resp" | sed -n 's/.*"settings":\({.*}\)/\1/p')
+  apply_settings "$settings"
+  log "heartbeat OK"
+  return 0
+}
+
+# ---------------------------------------------------------------- uam ------
+setup_uam() {
+  # Point the captive portal (CoovaChilli) at this platform's portal page.
+  [ -f /etc/hotspot-lagbe/uam.sh ] && sh /etc/hotspot-lagbe/uam.sh "$API_BASE" "$NAS_ID" || true
+}
+
+# ------------------------------------------------------------- main --------
+main() {
+  mkdir -p "$STATE_DIR"
+  case "$1" in
+    once|"" )
+      [ "$ENABLED" = "1" ] || { log "disabled (hotspotlagbe.main.enabled=0)"; exit 0; }
+      if [ -z "$NAS_ID" ] || [ -z "$SECRET" ]; then
+        do_claim || exit 1
+      fi
+      do_heartbeat || exit 1
+      setup_uam
+      ;;
+    loop )
+      [ "$ENABLED" = "1" ] || { log "disabled"; exit 0; }
+      while true; do
+        if [ -z "$NAS_ID" ] || [ -z "$SECRET" ]; then
+          do_claim || { sleep 30; continue; }
+        fi
+        do_heartbeat || true
+        sleep "$HB_SEC"
+      done
+      ;;
+    status )
+      cat "$STATE_FILE" 2>/dev/null || echo '{"state":"unknown"}'
+      ;;
+    reset )
+      $UCI_BIN delete hotspotlagbe.main.nas_id 2>/dev/null
+      $UCI_BIN delete hotspotlagbe.main.secret 2>/dev/null
+      $UCI_BIN commit hotspotlagbe
+      rm -f "$STATE_FILE"
+      log "identity reset — re-claim on next start"
+      ;;
+    * )
+      echo "usage: hl-agent {once|loop|status|reset}"
+      exit 2
+      ;;
+  esac
+}
+
+main "$@"

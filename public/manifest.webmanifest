@@ -1,0 +1,12 @@
+{
+  "name": "Hotspot Lagbe",
+  "short_name": "Hotspot Lagbe",
+  "description": "কমিউনিটি ওয়াই-ফাই প্ল্যাটফর্ম — গেস্ট পোর্টাল, হোস্ট অ্যাপ ও অ্যাডমিন প্যানেল",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#fafaf9",
+  "theme_color": "#0f766e",
+  "icons": [
+    { "src": "/assets/img/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }
+  ]
+}

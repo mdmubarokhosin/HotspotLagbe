@@ -1,0 +1,21 @@
+# Hotspot Lagbe — UCI configuration for hl-agent
+# Owner panel -> router -> claim code goes into claim_code below.
+# Everything else is pushed from the platform automatically.
+
+config hotspotlagbe 'main'
+	option enabled '1'
+	# Platform base URL (Cloudflare Pages / your domain)
+	option api_base 'https://hotspotlagbe.com'
+	# Claim code from the Owner panel (Owner -> router -> Router devices)
+	option claim_code ''
+	# Filled automatically after a successful claim — do not edit
+	option nas_id ''
+	option secret ''
+	# Heartbeat interval (seconds) — settings push rides on every beat
+	option heartbeat_sec '60'
+	# Local fallbacks before the first successful heartbeat
+	option share_enabled '1'
+	option share_max_down_kbps '8000'
+	option share_max_up_kbps '2000'
+	option max_guests '16'
+	option guest_ssid 'Hotspot Lagbe WiFi'

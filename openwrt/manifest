@@ -1,0 +1,13 @@
+# Hotspot Lagbe firmware — package manifest
+# Base: OpenWrt 23.05.x (ath79/ipq/glen... per profile)
+# Agent packages (built from this repo):
+hotspot-lagbe-agent
+luci-app-hotspotlagbe
+# Platform:
+coova-chilli        # captive portal UAM (CoovaChilli protocol)
+sqm-scripts         # bandwidth shaping — share speed limits from the panel
+luci                # web UI
+libjson-c           # agent JSON parsing support
+curl                # agent HTTPS transport (fallback: uclient-fetch)
+ca-certificates     # HTTPS to the platform
+-kmod-pppoe -ppp    # router-only builds do not need PPPoE (add back for WAN PPPoE)

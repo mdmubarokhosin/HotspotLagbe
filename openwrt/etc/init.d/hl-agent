@@ -1,0 +1,30 @@
+#!/bin/sh /etc/rc.common
+# Hotspot Lagbe firmware agent — procd init script
+
+START=99
+STOP=10
+USE_PROCD=1
+PROG=/usr/bin/hl-agent
+
+start_service() {
+	local enabled
+	enabled=$(uci -q get hotspotlagbe.main.enabled || echo 0)
+	[ "$enabled" = "1" ] || return 0
+
+	procd_open_instance
+	procd_set_param command "$PROG" loop
+	procd_set_param respawn 3600 5 0
+	procd_set_param stdout 0
+	procd_set_param stderr 1
+	procd_set_param env HL_API_BASE="$(uci -q get hotspotlagbe.main.api_base || echo 'https://hotspotlagbe.com')"
+	procd_close_instance
+}
+
+stop_service() {
+	service_stop "$PROG"
+}
+
+reload_service() {
+	stop
+	start
+}

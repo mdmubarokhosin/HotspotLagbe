@@ -1,0 +1,33 @@
+#!/bin/sh
+# Hotspot Lagbe — first-boot defaults (uci-defaults)
+# Runs once on the first boot of the Hotspot Lagbe firmware image.
+
+# 1) default UCI config for hl-agent
+[ -f /etc/config/hotspotlagbe ] || cp /etc/hotspot-lagbe/hotspotlagbe.defaults /etc/config/hotspotlagbe 2>/dev/null || true
+
+# 2) dedicated guest Wi-Fi iface skeleton (router mode)
+if uci -q get wireless.radio0 >/dev/null 2>&1 && ! uci -q get wireless.default_guest >/dev/null 2>&1; then
+	uci set wireless.default_guest=wifi-iface
+	uci set wireless.default_guest.device='radio0'
+	uci set wireless.default_guest.network='guest'
+	uci set wireless.default_guest.mode='ap'
+	uci set wireless.default_guest.ssid='Hotspot Lagbe WiFi'
+	uci set wireless.default_guest.encryption='psk2'
+	uci set wireless.default_guest.key='guest12345'
+	uci set wireless.default_guest.isolate='1'
+	uci commit wireless
+fi
+
+# 3) guest network skeleton (isolated VLAN bridge)
+if ! uci -q get network.guest >/dev/null 2>&1; then
+	uci set network.guest=interface
+	uci set network.guest.proto='static'
+	uci set network.guest.ipaddr='10.66.66.1'
+	uci set network.guest.netmask='255.255.255.0'
+	uci commit network
+fi
+
+# 4) enable + start the agent on boot
+/etc/init.d/hl-agent enable
+
+exit 0
